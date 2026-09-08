@@ -1,10 +1,7 @@
 const axios = require('axios');
-const XLSX = require('xlsx');
-const path = require('path');
 const tokenService = require('./tokenService');
 const PLM_CONFIG = require('../config/plm.config');
-
-const EXCEL_FILE = 'RangeSayacv3_yeni_taslakv2.xlsx';
+const COSTINGDB_CONFIG = require('../config/costingDb.config');
 
 const EXCLUDED_THEME_IDS = new Set([1172, 1240, 1239, 1169, 1168, 1167, 1166]);
 
@@ -18,14 +15,26 @@ const normAltSezon = (v) => (v === undefined || v === null || v === '') ? '' : S
 class PlmThemeCategoryService {
   constructor() {
     this.planData = [];
-    this.loadPlanData();
   }
 
-  loadPlanData() {
+  /**
+   * Plan verisini CostingDB API'sinden çeker.
+   * Dönen satırlar RangeSayacv3_yeni_taslakv2.xlsx kolon adlarıyla birebir
+   * aynıdır; bu yüzden aşağıdaki eşleme ve tüm hesaplama mantığı Excel
+   * dönemindeki haliyle korunur (API çıktısı değişmez).
+   *
+   * Eskiden dosya constructor'da senkron okunuyordu; plan artık uzak bir
+   * kaynakta olduğu için her hesaplamada (calculateProgress) tazeleniyor —
+   * böylece plan güncellemesi için sunucuyu yeniden başlatmak gerekmiyor.
+   */
+  async loadPlanData() {
+    const url = `${COSTINGDB_CONFIG.baseUrl}${COSTINGDB_CONFIG.endpoints.themePlan}`;
     try {
-      const workbook = XLSX.readFile(path.join(__dirname, '../../', EXCEL_FILE));
-      const ws = workbook.Sheets[workbook.SheetNames[0]];
-      const rows = XLSX.utils.sheet_to_json(ws);
+      const response = await axios.get(url, {
+        headers: { 'Accept': 'application/json' },
+        timeout: COSTINGDB_CONFIG.timeoutMs
+      });
+      const rows = Array.isArray(response.data) ? response.data : [];
       this.planData = rows.map(r => ({
         marka:         r['MARKA']          || '',
         brandId:       Number(r['BrandId'])        || 0,
@@ -43,10 +52,11 @@ class PlmThemeCategoryService {
         subCategoryId: Number(r['SubCategoryId'])   || 0,
         pOpt:          Number(r['Opt Say'])          || 0
       }));
-      console.log(`✅ Tema-Kategori plan verisi yüklendi: ${this.planData.length} satır`);
-    } catch (err) {
-      console.error('❌ Excel yüklenirken hata:', err.message);
-      this.planData = [];
+      console.log(`✅ Tema-Kategori planı CostingDB API'sinden yüklendi: ${this.planData.length} satır`);
+      return this.planData;
+    } catch (error) {
+      console.error(`❌ Tema-Kategori plan verisi CostingDB API'sinden alınamadı (${url}): ${error.message}`);
+      throw new Error(`Tema Plan verisi CostingDB API'sinden alınamadı: ${error.message}`);
     }
   }
 
@@ -119,7 +129,7 @@ class PlmThemeCategoryService {
 
   /**
    * PLM'den style + colorway verilerini çek
-   * SeasonId ve BrandId filtrelerini Excel'den dinamik oluştur
+   * SeasonId ve BrandId filtrelerini plan verisinden dinamik oluştur
    */
   async fetchStylesFromPLM() {
     const authHeader = await tokenService.getAuthorizationHeader();
@@ -168,6 +178,10 @@ class PlmThemeCategoryService {
    * Hesaplama: her plan satırı için PLM'den tOpt, gOpt ve gerçekleşen listesi üret
    */
   async calculateProgress() {
+    // Plan verisi (tema × kategori) CostingDB API'sinden okunur.
+    // fetchStylesFromPLM sezon/marka filtresini bu veriden türettiği için önce gelmeli.
+    await this.loadPlanData();
+
     const plmStyles = await this.fetchStylesFromPLM();
 
     // Colorway'lere tema PID'sinden Alt_Sezon'u çöz ve iliştir (eşleştirme bununla yapılır).

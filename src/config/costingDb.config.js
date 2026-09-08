@@ -1,12 +1,14 @@
 /**
  * IpekyolCostingDB API Configuration
  *
- * RangeSayac plan verileri (eski RangeSayacv6_2.xlsx / Rangesayacv7_2.xlsx) artık
- * bu servisin `?format=plan` uçlarından okunuyor. Uçlar, ilgili Excel'lerin kolon
- * adlarıyla birebir aynı JSON döndürür; bu yüzden eşleştirme mantığı değişmeden kalır.
+ * RangeSayac plan verileri (eski RangeSayacv6_2.xlsx / Rangesayacv7_2.xlsx /
+ * RangeSayacv3_yeni_taslakv2.xlsx) artık bu servisin `?format=plan` uçlarından
+ * okunuyor. Uçlar, ilgili Excel'lerin kolon adlarıyla birebir aynı JSON döndürür;
+ * bu yüzden eşleştirme mantığı ve API çıktısı değişmeden kalır.
  *
- *   Option Plan (v6.2): GET /api/option-plan-parametreleri?format=plan
- *   Range Plan  (v7.2): GET /api/range-plan-parametreleri?format=plan
+ *   Option Plan (v6.2):    GET /api/option-plan-parametreleri?format=plan
+ *   Range Plan  (v7.2):    GET /api/range-plan-parametreleri?format=plan
+ *   Tema Plan (theme-cat): GET /api/theme-plan-parametreleri?format=plan
  */
 
 const COSTINGDB_CONFIG = {
@@ -15,7 +17,8 @@ const COSTINGDB_CONFIG = {
   // Plan uçları (Excel yerine kaynak)
   endpoints: {
     optionPlan: '/api/option-plan-parametreleri?format=plan',
-    rangePlan: '/api/range-plan-parametreleri?format=plan'
+    rangePlan: '/api/range-plan-parametreleri?format=plan',
+    themePlan: '/api/theme-plan-parametreleri?format=plan'
   },
 
   // Heroku dyno soğuk başlatması + veri boyutu için makul bir zaman aşımı
