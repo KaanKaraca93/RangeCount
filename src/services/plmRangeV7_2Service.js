@@ -142,7 +142,7 @@ class PLMRangeV7_2Service {
       const extFldFilter = extFldIds.map(id => `ExtFldId eq ${id}`).join(' or ');
 
       const params = {
-        '$filter': 'IsDeleted eq 0 and Status ne 103 and status ne 1 and BrandId in (4,8) and DivisionId eq 6',
+        '$filter': 'IsDeleted eq 0 and Status ne 103 and status ne 1 and BrandId in (4,8) and DivisionId in (6,8)',
         '$select': 'StyleId,StyleCode,SeasonId',
         '$expand': [
           `styleextendedfieldvalues($select=DropdownValues,Id,ExtFldId;$filter=${extFldFilter};$expand=StyleExtendedFields($select=Name))`,

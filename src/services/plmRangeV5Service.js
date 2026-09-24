@@ -34,7 +34,7 @@ class PLMRangeV5Service {
       const url = `${PLM_CONFIG.ionApiUrl}/${PLM_CONFIG.tenantId}/FASHIONPLM/odata2/api/odata2/Style`;
       
       const params = {
-        '$filter': 'SeasonId eq 10 and IsDeleted eq 0 and Status ne 103 and status ne 1 and BrandId in (4,8) and DivisionId eq 6',
+        '$filter': 'SeasonId eq 10 and IsDeleted eq 0 and Status ne 103 and status ne 1 and BrandId in (4,8) and DivisionId in (6,8)',
         '$select': 'StyleId,StyleCode',
         '$expand': 'styleextendedfieldvalues($select=DropdownValues,Id,ExtFldId;$filter=ExtFldId eq e8b38ebc-0c41-4bdf-b228-f3ba7d136dd0 or ExtFldId eq b37df9ef-7877-4f8a-b850-b5335cc790db or ExtFldId eq a8af8331-0c65-49e1-94aa-e2abac635749 or ExtFldId eq 0e41ca5e-d812-47e5-8b5b-3e018294683b or ExtFldId eq c075b044-335f-4129-a5e7-c51745591e25 or ExtFldId eq cc4fdbe7-c46e-41e7-8047-29793bccfdd0 or ExtFldId eq 38ba7340-72b8-434b-a246-def36b7db42a;$expand=StyleExtendedFields($select=Name)),brand,SubCategory,ProductSubSubCategory,UserDefinedField5,StyleColorways($select=StyleColorwayId,Code,Name,FreeFieldOne;$expand=ColorwayUserDefinedField5;$filter=ColorwayStatus ne 4)'
       };

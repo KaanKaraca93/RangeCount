@@ -145,7 +145,7 @@ class RangeCountSourceV6_2Service {
 
       const params = {
         // SeasonId filtresi yok — Excel'deki SeasonId ile matching yapılıyor
-        '$filter': 'IsDeleted eq 0 and Status ne 103 and Status ne 1 and BrandId in (4,8) and DivisionId eq 6',
+        '$filter': 'IsDeleted eq 0 and Status ne 103 and Status ne 1 and BrandId in (4,8) and DivisionId in (6,8)',
         '$select': 'StyleId,StyleCode,SeasonId,NumericValue1,Quantity',
         '$expand': [
           'MarketField3',

@@ -60,7 +60,7 @@ class RangeCountSourceService {
       
       const url = `${PLM_CONFIG.ionApiUrl}/${PLM_CONFIG.tenantId}/FASHIONPLM/odata2/api/odata2/Style`;
       const params = {
-        '$filter': 'SeasonId eq 10 and IsDeleted eq 0 and Status ne 103 and Status ne 1 and BrandId in (4,8) and DivisionId eq 6',
+        '$filter': 'SeasonId eq 10 and IsDeleted eq 0 and Status ne 103 and Status ne 1 and BrandId in (4,8) and DivisionId in (6,8)',
         '$select': 'StyleId,StyleCode,NumericValue1,Quantity',
         '$expand': 'MarketField3,Brand,SubCategory,ProductSubSubCategory,UserDefinedField5,StyleColorways($select=StyleColorwayId,Code,Name,ColorwayUserField1,FreeFieldOne,FreeFieldFive;$expand=ColorwayUserDefinedField4,ColorwayUserDefinedField5;$filter=ColorwayStatus ne 4),StyleExtendedFieldValues($select=StyleId,Id,ExtFldId,NumberValue,CheckboxValue;$filter=ExtFldId eq a21b2b14-8ca3-49f2-8e80-b12823bf14a2 or ExtFldId eq 79cb5b20-3028-44d4-a85e-ed18c00af3c8;$orderby=ExtFldId;$expand=StyleExtendedFields($select=Name))'
       };
