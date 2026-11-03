@@ -5,6 +5,14 @@ const plmLookupService = require('./plmLookupService');
 
 const EXCLUDED_THEME_IDS = new Set([1172, 1240, 1239, 1169, 1168, 1167, 1166]);
 
+// PLM'den stiller sayfa sayfa çekilip her sayfa hemen satıra çevrilir; tüm
+// sonucu (ham yanıt ~140 MB) tek seferde belleğe almak dyno'yu (512 MB)
+// aşıp uygulamayı düşürüyordu (H10). Aynı anda STYLE_PAGES_IN_FLIGHT sayfa
+// çekilir: bellek birkaç sayfayla sınırlı kalır, süre uzamaz (router 30 sn).
+// Not: PLM $top'u nextLink vermeden keser; sayfalama $orderby + $skip ile yapılır.
+const STYLE_PAGE_SIZE = Number(process.env.STYLE_COSTING_PAGE_SIZE) || 100;
+const STYLE_PAGES_IN_FLIGHT = Number(process.env.STYLE_COSTING_PAGES_IN_FLIGHT) || 4;
+
 // Tema meta verisi (Alt_Sezon vb.) IDM'den okunur ve nadiren değişir.
 // PID bazında cache'lenir; aynı tema birden çok colorway tarafından paylaşılır.
 const THEME_ATTR_TTL_MS = 30 * 60 * 1000; // 30 dakika
@@ -33,10 +41,10 @@ const COLORWAY_USER_FIELD1_MAP = {
  */
 class StyleCostingService {
   /**
-   * PLM'den style costing verilerini çek
+   * PLM'den style costing verilerinin bir sayfasını çek (StyleId sırasıyla).
    * SupplierId=2 (Hedef Maliyet) için tüm cost elements + extended fields
    */
-  async fetchStyleCostingData() {
+  async fetchStyleCostingPage(skip, top) {
     try {
       const authHeader = await tokenService.getAuthorizationHeader();
       
@@ -45,11 +53,12 @@ class StyleCostingService {
         '$select': 'StyleId,StyleCode,NumericValue1,Quantity,DeliveryIdList,Remark,SeasonId,Status',
         '$filter': 'SeasonId in (10,11) and BrandId in (4,8) and DivisionId in (6,8) and Status ne 103 and Status ne 1',
         '$expand': 'UserDefinedField5($select=Id,Name),Season($select=Id,Name),StyleStatus($select=Id,Name),MarketField3($select=Name),MarketField5($select=Name),SubCategory($select=Id,Name),ProductSubSubCategory($select=Id,Name),Brand($select=Id,Name),Division($select=Id,Name,Code),StyleSupplier($select=Name),StyleBOO($select=Id;$expand=StyleBOLOperation($select=Id,OperationId,Sam;$filter=OperationId eq 1)),StyleColorways($select=StyleColorwayId,Code,Name,MinimumQuantity,Quantity,ColorwayStatus,ThemeId,ColorwayUserField1,ColorwayUserField5,FreeFieldOne,FreeFieldFive,FreeFieldThree;$expand=theme($select=Code,Name,Description),ColorwayUserDefinedField4($select=Id,Name);$filter=ColorwayStatus ne 4),StyleExtendedFieldValues($select=StyleId,Id,ExtFldId,NumberValue,CheckBoxValue;$expand=StyleExtendedFields($select=Name)),StyleCosting($expand=StyleCostElements($expand=StyleCostingSupplierVals),StyleCostSuppliers($expand=StyleSupplier($select=Id,SupplierId,Code,SupplierName));$select=Id,CostModelId,CurrencyId)'
+        ,
+        '$orderby': 'StyleId',
+        '$top': top,
+        '$skip': skip
       };
-      
-      console.log(`📞 PLM'den style costing verileri çekiliyor...`);
-      console.log(`🔍 Filter: ${params['$filter']}`);
-      
+
       const response = await axios.get(url, {
         headers: {
           'Authorization': authHeader,
@@ -58,10 +67,7 @@ class StyleCostingService {
         params: params
       });
       
-      const styles = response.data.value || [];
-      console.log(`✅ PLM'den ${styles.length} style çekildi`);
-      
-      return styles;
+      return response.data.value || [];
       
     } catch (error) {
       console.error('❌ PLM isteği hatası:', error.message);
@@ -236,138 +242,148 @@ class StyleCostingService {
     try {
       console.log('🔧 Style costing hesaplaması başlatılıyor...');
       
-      const styles = await this.fetchStyleCostingData();
-
-      // Benzersiz tema PID'lerini topla (colorway.theme.Description = IDM PID)
-      // ve IDM'den Alt_Sezon + tüm tema özelliklerini önceden çek.
-      const themePids = new Set();
-      styles.forEach(style => {
-        (style.StyleColorways || []).forEach(cw => {
-          if (!cw || EXCLUDED_THEME_IDS.has(cw.ThemeId)) return;
-          const theme = cw.theme || cw.Theme;
-          const pid = theme ? theme.Description : null;
-          if (pid) themePids.add(pid);
-        });
-      });
-      console.log(`🎨 ${themePids.size} benzersiz tema için IDM Alt_Sezon verisi çekiliyor...`);
-      const themeAttrMap = await this.loadThemeAttributes([...themePids]);
-
       // Görünen isimleri ID'den (tr-tr) çöz — PLM generic lookup dili değişse de
       // çıktı tutarlı Türkçe kalır. Kolon adları (key) değişmez, sadece değerler.
       const lk = await plmLookupService.load();
 
       const results = [];
+      let styleCount = 0;
 
-      styles.forEach(style => {
-        // StyleCosting var mı? (case-insensitive)
-        const styleCosting = (style.STYLECOSTING && style.STYLECOSTING.length > 0) 
-          ? style.STYLECOSTING[0] 
-          : (style.StyleCosting && style.StyleCosting.length > 0)
-            ? style.StyleCosting[0]
-            : null;
-        
-        // SupplierId=2 için tedarikçi bilgilerini bul
-        const supplierInfo = styleCosting ? this.getTargetSupplierInfo(styleCosting) : { id: null, name: null };
-        const styleCostingSupplierId = supplierInfo.id;
+      console.log(`📞 PLM'den style costing verileri sayfa sayfa çekiliyor (${STYLE_PAGE_SIZE} x ${STYLE_PAGES_IN_FLIGHT})...`);
+      for (let page = 0, done = false; !done; page += STYLE_PAGES_IN_FLIGHT) {
+        const pages = await Promise.all(Array.from({ length: STYLE_PAGES_IN_FLIGHT }, (_, i) =>
+          this.fetchStyleCostingPage((page + i) * STYLE_PAGE_SIZE, STYLE_PAGE_SIZE)));
 
-        // Cost Elements'i çıkar
-        const costElements = styleCosting && styleCostingSupplierId 
-          ? this.extractCostElements(styleCosting, styleCostingSupplierId)
-          : {};
+        for (const styles of pages) {
+          styleCount += styles.length;
+          if (styles.length < STYLE_PAGE_SIZE) done = true;
 
-        // Extended Fields'i çıkar (case-insensitive)
-        const extendedFieldValues = style.StyleExtendedFieldValues || style.STYLEEXTENDEDFIELDVALUES || [];
-        const extendedFields = this.extractExtendedFields(extendedFieldValues);
-
-        // Her colorway için satır oluştur
-        if (style.StyleColorways && Array.isArray(style.StyleColorways)) {
-          style.StyleColorways.forEach(colorway => {
-            // 🚫 İptal temaları hariç tut
-            if (EXCLUDED_THEME_IDS.has(colorway.ThemeId)) return;
-
-            // Tema PID (theme.Description) → IDM'den çekilen Alt_Sezon + tüm özellikler
-            const themeObj = colorway.theme || colorway.Theme;
-            const themePid = themeObj ? themeObj.Description : null;
-            const themeAttr = (themePid && themeAttrMap[themePid])
-              ? themeAttrMap[themePid]
-              : { altSezon: null, attributes: {} };
-
-            const row = {
-              // Style bilgileri
-              opsiyonKodu: `${style.StyleCode}${colorway.Code}`,
-              styleId: style.StyleId,
-              styleCode: style.StyleCode,
-              numericValue1: style.NumericValue1, // PSF
-              styleQuantity: style.Quantity, // Style seviyesi planlanan adet
-              deliveryIdList: style.DeliveryIdList,
-              remark: style.Remark,
-              
-              // Yeni alanlar (isimler ID'den tr-tr çözülüyor, fallback = PLM .Name)
-              season: plmLookupService.name(lk, 'sezon', (style.Season ? style.Season.Id : null) ?? style.SeasonId, style.Season ? style.Season.Name : null),
-              styleStatus: plmLookupService.name(lk, 'status', (style.StyleStatus ? style.StyleStatus.Id : null) ?? style.Status, style.StyleStatus ? style.StyleStatus.Name : null),
-              
-              // Kategorik bilgiler
-              division: plmLookupService.name(lk, 'division', style.Division ? style.Division.Id : null, style.Division ? style.Division.Name : null),
-              marka: plmLookupService.name(lk, 'brand', style.Brand ? style.Brand.Id : null, style.Brand ? style.Brand.Name : null),
-              brandId: style.Brand ? style.Brand.Id : null,
-              urunGrubu: plmLookupService.name(lk, 'subCategory', style.SubCategory ? style.SubCategory.Id : null, style.SubCategory ? style.SubCategory.Name : null),
-              subCategoryId: style.SubCategory ? style.SubCategory.Id : null,
-              urunAltGrubu: plmLookupService.name(lk, 'subSubCategory', (style.ProductSubSubCategory || style.Productsubsubcategory) ? (style.ProductSubSubCategory || style.Productsubsubcategory).Id : null, (style.ProductSubSubCategory || style.Productsubsubcategory) ? (style.ProductSubSubCategory || style.Productsubsubcategory).Name : null),
-              subSubCategoryId: (style.ProductSubSubCategory || style.Productsubsubcategory) ? (style.ProductSubSubCategory || style.Productsubsubcategory).Id : null,
-              sam: (() => {
-                const boo = style.StyleBOO && style.StyleBOO[0];
-                const op  = boo && boo.StyleBOLOperation && boo.StyleBOLOperation[0];
-                return op ? op.Sam : null;
-              })(),
-              marketField3: style.MarketField3 ? style.MarketField3.Name : null,
-              marketField5: style.MarketField5 ? style.MarketField5.Name : null,
-              udf5: plmLookupService.name(lk, 'segment', style.UserDefinedField5 ? style.UserDefinedField5.Id : null, style.UserDefinedField5 ? style.UserDefinedField5.Name : null),
-              udf5Id: style.UserDefinedField5 ? style.UserDefinedField5.Id : null,
-              
-              // Colorway bilgileri
-              colorwayId: colorway.StyleColorwayId,
-              colorwayCode: colorway.Code,
-              colorwayName: colorway.Name,
-              colorwayStatus: colorway.ColorwayStatus,
-              minimumQuantity: colorway.MinimumQuantity,
-              quantity: colorway.Quantity,
-              colorwayUserField1: plmLookupService.name(lk, 'fashionPyramid', colorway.ColorwayUserField1, COLORWAY_USER_FIELD1_MAP[colorway.ColorwayUserField1] || colorway.ColorwayUserField1), // Fashion Pyramid
-              colorwayUserField4: plmLookupService.name(lk, 'lifeStyleGrup', colorway.ColorwayUserDefinedField4 ? colorway.ColorwayUserDefinedField4.Id : null, colorway.ColorwayUserDefinedField4 ? colorway.ColorwayUserDefinedField4.Name : null),
-              colorwayUserField5: colorway.ColorwayUserField5, // Yeni alan
-              freeFieldOne: colorway.FreeFieldOne, // Cluster
-              freeFieldFive: colorway.FreeFieldFive,
-              freeFieldThree: colorway.FreeFieldThree, // Faz
-              cud4: plmLookupService.name(lk, 'lifeStyleGrup', colorway.ColorwayUserDefinedField4 ? colorway.ColorwayUserDefinedField4.Id : null, colorway.ColorwayUserDefinedField4 ? colorway.ColorwayUserDefinedField4.Name : null),
-              cud4Id: colorway.ColorwayUserDefinedField4 ? colorway.ColorwayUserDefinedField4.Id : null,
-              cud5: colorway.ColorwayUserDefinedField5 ? colorway.ColorwayUserDefinedField5.Name : null,
-              cud5Id: colorway.ColorwayUserDefinedField5 ? colorway.ColorwayUserDefinedField5.Id : null,
-              
-              // Theme bilgileri (colorway seviyesinde - case-insensitive)
-              themeCode: (colorway.theme || colorway.Theme) ? (colorway.theme || colorway.Theme).Code : null,
-              themeName: (colorway.theme || colorway.Theme) ? (colorway.theme || colorway.Theme).Name : null,
-              themeDescription: (colorway.theme || colorway.Theme) ? (colorway.theme || colorway.Theme).Description : null,
-
-              // Tema meta verisi (IDM üzerinden — colorway seviyesinde)
-              altSezon: themeAttr.altSezon,
-              themeAttributes: themeAttr.attributes,
-              
-              // Ana tedarikçi (Style seviyesinden)
-              supplierName: style.StyleSupplier ? style.StyleSupplier.Name : null,
-              // Costing bilgileri (SupplierId=2 hedef maliyet)
-              hasCostingData: styleCostingSupplierId ? true : false,
-              styleCostingSupplierId: styleCostingSupplierId,
-              
-              // Cost Elements (dinamik kolonlar)
-              ...costElements,
-              
-              // Extended Fields (dinamik kolonlar)
-              ...extendedFields
-            };
-
-            results.push(row);
+          // Bu sayfadaki benzersiz tema PID'leri (colorway.theme.Description = IDM PID);
+          // IDM'den Alt_Sezon + tüm tema özellikleri (PID bazında cache'li).
+          const themePids = new Set();
+          styles.forEach(style => {
+            (style.StyleColorways || []).forEach(cw => {
+              if (!cw || EXCLUDED_THEME_IDS.has(cw.ThemeId)) return;
+              const theme = cw.theme || cw.Theme;
+              const pid = theme ? theme.Description : null;
+              if (pid) themePids.add(pid);
+            });
           });
+          const themeAttrMap = await this.loadThemeAttributes([...themePids]);
+
+            styles.forEach(style => {
+              // StyleCosting var mı? (case-insensitive)
+              const styleCosting = (style.STYLECOSTING && style.STYLECOSTING.length > 0) 
+                ? style.STYLECOSTING[0] 
+                : (style.StyleCosting && style.StyleCosting.length > 0)
+                  ? style.StyleCosting[0]
+                  : null;
+        
+              // SupplierId=2 için tedarikçi bilgilerini bul
+              const supplierInfo = styleCosting ? this.getTargetSupplierInfo(styleCosting) : { id: null, name: null };
+              const styleCostingSupplierId = supplierInfo.id;
+
+              // Cost Elements'i çıkar
+              const costElements = styleCosting && styleCostingSupplierId 
+                ? this.extractCostElements(styleCosting, styleCostingSupplierId)
+                : {};
+
+              // Extended Fields'i çıkar (case-insensitive)
+              const extendedFieldValues = style.StyleExtendedFieldValues || style.STYLEEXTENDEDFIELDVALUES || [];
+              const extendedFields = this.extractExtendedFields(extendedFieldValues);
+
+              // Her colorway için satır oluştur
+              if (style.StyleColorways && Array.isArray(style.StyleColorways)) {
+                style.StyleColorways.forEach(colorway => {
+                  // 🚫 İptal temaları hariç tut
+                  if (EXCLUDED_THEME_IDS.has(colorway.ThemeId)) return;
+
+                  // Tema PID (theme.Description) → IDM'den çekilen Alt_Sezon + tüm özellikler
+                  const themeObj = colorway.theme || colorway.Theme;
+                  const themePid = themeObj ? themeObj.Description : null;
+                  const themeAttr = (themePid && themeAttrMap[themePid])
+                    ? themeAttrMap[themePid]
+                    : { altSezon: null, attributes: {} };
+
+                  const row = {
+                    // Style bilgileri
+                    opsiyonKodu: `${style.StyleCode}${colorway.Code}`,
+                    styleId: style.StyleId,
+                    styleCode: style.StyleCode,
+                    numericValue1: style.NumericValue1, // PSF
+                    styleQuantity: style.Quantity, // Style seviyesi planlanan adet
+                    deliveryIdList: style.DeliveryIdList,
+                    remark: style.Remark,
+              
+                    // Yeni alanlar (isimler ID'den tr-tr çözülüyor, fallback = PLM .Name)
+                    season: plmLookupService.name(lk, 'sezon', (style.Season ? style.Season.Id : null) ?? style.SeasonId, style.Season ? style.Season.Name : null),
+                    styleStatus: plmLookupService.name(lk, 'status', (style.StyleStatus ? style.StyleStatus.Id : null) ?? style.Status, style.StyleStatus ? style.StyleStatus.Name : null),
+              
+                    // Kategorik bilgiler
+                    division: plmLookupService.name(lk, 'division', style.Division ? style.Division.Id : null, style.Division ? style.Division.Name : null),
+                    marka: plmLookupService.name(lk, 'brand', style.Brand ? style.Brand.Id : null, style.Brand ? style.Brand.Name : null),
+                    brandId: style.Brand ? style.Brand.Id : null,
+                    urunGrubu: plmLookupService.name(lk, 'subCategory', style.SubCategory ? style.SubCategory.Id : null, style.SubCategory ? style.SubCategory.Name : null),
+                    subCategoryId: style.SubCategory ? style.SubCategory.Id : null,
+                    urunAltGrubu: plmLookupService.name(lk, 'subSubCategory', (style.ProductSubSubCategory || style.Productsubsubcategory) ? (style.ProductSubSubCategory || style.Productsubsubcategory).Id : null, (style.ProductSubSubCategory || style.Productsubsubcategory) ? (style.ProductSubSubCategory || style.Productsubsubcategory).Name : null),
+                    subSubCategoryId: (style.ProductSubSubCategory || style.Productsubsubcategory) ? (style.ProductSubSubCategory || style.Productsubsubcategory).Id : null,
+                    sam: (() => {
+                      const boo = style.StyleBOO && style.StyleBOO[0];
+                      const op  = boo && boo.StyleBOLOperation && boo.StyleBOLOperation[0];
+                      return op ? op.Sam : null;
+                    })(),
+                    marketField3: style.MarketField3 ? style.MarketField3.Name : null,
+                    marketField5: style.MarketField5 ? style.MarketField5.Name : null,
+                    udf5: plmLookupService.name(lk, 'segment', style.UserDefinedField5 ? style.UserDefinedField5.Id : null, style.UserDefinedField5 ? style.UserDefinedField5.Name : null),
+                    udf5Id: style.UserDefinedField5 ? style.UserDefinedField5.Id : null,
+              
+                    // Colorway bilgileri
+                    colorwayId: colorway.StyleColorwayId,
+                    colorwayCode: colorway.Code,
+                    colorwayName: colorway.Name,
+                    colorwayStatus: colorway.ColorwayStatus,
+                    minimumQuantity: colorway.MinimumQuantity,
+                    quantity: colorway.Quantity,
+                    colorwayUserField1: plmLookupService.name(lk, 'fashionPyramid', colorway.ColorwayUserField1, COLORWAY_USER_FIELD1_MAP[colorway.ColorwayUserField1] || colorway.ColorwayUserField1), // Fashion Pyramid
+                    colorwayUserField4: plmLookupService.name(lk, 'lifeStyleGrup', colorway.ColorwayUserDefinedField4 ? colorway.ColorwayUserDefinedField4.Id : null, colorway.ColorwayUserDefinedField4 ? colorway.ColorwayUserDefinedField4.Name : null),
+                    colorwayUserField5: colorway.ColorwayUserField5, // Yeni alan
+                    freeFieldOne: colorway.FreeFieldOne, // Cluster
+                    freeFieldFive: colorway.FreeFieldFive,
+                    freeFieldThree: colorway.FreeFieldThree, // Faz
+                    cud4: plmLookupService.name(lk, 'lifeStyleGrup', colorway.ColorwayUserDefinedField4 ? colorway.ColorwayUserDefinedField4.Id : null, colorway.ColorwayUserDefinedField4 ? colorway.ColorwayUserDefinedField4.Name : null),
+                    cud4Id: colorway.ColorwayUserDefinedField4 ? colorway.ColorwayUserDefinedField4.Id : null,
+                    cud5: colorway.ColorwayUserDefinedField5 ? colorway.ColorwayUserDefinedField5.Name : null,
+                    cud5Id: colorway.ColorwayUserDefinedField5 ? colorway.ColorwayUserDefinedField5.Id : null,
+              
+                    // Theme bilgileri (colorway seviyesinde - case-insensitive)
+                    themeCode: (colorway.theme || colorway.Theme) ? (colorway.theme || colorway.Theme).Code : null,
+                    themeName: (colorway.theme || colorway.Theme) ? (colorway.theme || colorway.Theme).Name : null,
+                    themeDescription: (colorway.theme || colorway.Theme) ? (colorway.theme || colorway.Theme).Description : null,
+
+                    // Tema meta verisi (IDM üzerinden — colorway seviyesinde)
+                    altSezon: themeAttr.altSezon,
+                    themeAttributes: themeAttr.attributes,
+              
+                    // Ana tedarikçi (Style seviyesinden)
+                    supplierName: style.StyleSupplier ? style.StyleSupplier.Name : null,
+                    // Costing bilgileri (SupplierId=2 hedef maliyet)
+                    hasCostingData: styleCostingSupplierId ? true : false,
+                    styleCostingSupplierId: styleCostingSupplierId,
+              
+                    // Cost Elements (dinamik kolonlar)
+                    ...costElements,
+              
+                    // Extended Fields (dinamik kolonlar)
+                    ...extendedFields
+                  };
+
+                  results.push(row);
+                });
+              }
+            });
         }
-      });
+      }
+      console.log(`✅ PLM'den ${styleCount} style işlendi`);
 
       console.log(`✅ Toplam ${results.length} colorway satırı oluşturuldu`);
       console.log(`   - Costing verisi olan: ${results.filter(r => r.hasCostingData).length}`);
