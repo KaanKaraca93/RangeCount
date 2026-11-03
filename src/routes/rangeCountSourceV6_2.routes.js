@@ -15,12 +15,15 @@ const rangeCountSourceV6_2Service = require('../services/rangeCountSourceV6_2Ser
  *   get:
  *     summary: V6.2 plan vs gerçekleşen (Alt_Sezon bazlı)
  *     description: >
- *       RangeSayacv6_2.xlsx'teki her placeholder (plan) satırını PLM'deki B-cluster
- *       colorway'lerle eşleştirir. V6 ile aynı kriterler kullanılır; tek fark,
- *       eşleştirmede FreeFieldThree yerine Alt_Sezon kullanılmasıdır. Alt_Sezon,
- *       colorway temasının PID'sinden (Theme.Description) IDM
- *       /IDM/api/items/{pid} → attrs.attr[Alt_Sezon] üzerinden çözülür.
- *       Eşleşmeyen B-cluster colorway'ler Plan=0 / Gerçekleşen=1 olarak eklenir.
+ *       CostingDB Option Plan'daki (?format=plan) her placeholder satırını PLM
+ *       colorway'leriyle eşleştirir. V6 kriterlerine ek olarak Alt_Sezon, Cluster ve
+ *       Koleksiyon_Tipi kullanılır; üçü de colorway temasının PID'sinden
+ *       (Theme.Description) IDM /IDM/api/items/{pid} → attrs.attr üzerinden çözülür.
+ *       Plan satırı Cluster / Koleksiyon Tipi taşımıyorsa eski davranış: yalnız B cluster.
+ *       Eşleşmeyen colorway'ler, plandaki (cluster, koleksiyon tipi) kapsamındaysa
+ *       Plan=0 / Gerçekleşen=1 olarak eklenir. Çıktıda ft/ftId (= Model Özellik,
+ *       colorway CUD5) korunur; modelOzellik, cluster, clusterCode, koleksiyonTipi,
+ *       koleksiyonTipiCode alanları eklenmiştir.
  *     tags: [Range Count Source V6.2]
  *     responses:
  *       200:

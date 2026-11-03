@@ -13,15 +13,26 @@ const FASHION_PYRAMID_LOOKUP = {
   12: "Twist Signature", 13: "Twist Fashion", 14: "Iconic / Hero"
 };
 
-// Tema meta verisi (Alt_Sezon) IDM'den okunur ve nadiren değişir.
-// PID bazında cache'lenir; aynı tema birden çok colorway tarafından paylaşılır.
+// Tema meta verisi (Alt_Sezon, Cluster, Koleksiyon_Tipi) IDM'den okunur ve nadiren
+// değişir. PID bazında cache'lenir; aynı tema birden çok colorway tarafından paylaşılır.
 const THEME_ALT_SEZON_TTL_MS = 30 * 60 * 1000; // 30 dakika
-const themeAltSezonCache = new Map(); // themePid -> { value, loadedAt }
+const themeAltSezonCache = new Map(); // themePid -> { value: {altSezon, cluster, koleksiyonTipi}, loadedAt }
+// Theme_Attributes valueset'leri (kod -> görünen ad): Cluster "013" -> "B",
+// Koleksiyon_Tipi "001" -> "Ana Koleksiyon".
+let themeValuesetCache = null; // { cluster: Map, koleksiyonTipi: Map, loadedAt }
+
+// Plan satırı tema kırılımı taşımıyorsa (eski plan) önceki davranış korunur:
+// yalnız B cluster, koleksiyon tipi şartı yok.
+const DEFAULT_CLUSTER_CODE = '013'; // B
 
 const normAltSezon = (v) => (v == null || v === '') ? null : String(v).trim().toUpperCase();
 
 /**
  * Range Count Source V6.2 Service
+ * Tema kırılımları (Cluster / Koleksiyon_Tipi): plan satırının ClusterCode ve
+ * KoleksiyonTipiCode'u, colorway temasının IDM attribute'larıyla eşleştirilir
+ * (Alt_Sezon ile aynı IDM çağrısından okunur). Eskiden sabit "yalnız B cluster"
+ * filtresi vardı; kırılım taşımayan plan satırları için bu davranış korunur.
  * V6 ile aynı mantık, tek fark:
  *   - Eşleştirme kriterinde FreeFieldThree yerine Alt_Sezon kullanılıyor.
  *   - Alt_Sezon PLM'de doğrudan yok; colorway temasının PID'si
@@ -59,8 +70,9 @@ class RangeCountSourceV6_2Service {
   }
 
   /**
-   * IDM'den tema PID'si için Alt_Sezon değerini çek (cache'li).
-   * Tema PID'si colorway.Theme.Description alanında tutuluyor.
+   * IDM'den tema PID'si için Alt_Sezon, Cluster ve Koleksiyon_Tipi değerlerini
+   * tek çağrıda çeker (cache'li). Tema PID'si colorway.Theme.Description alanında.
+   * Cluster / Koleksiyon_Tipi valueset KODU olarak döner (örn. "013", "001").
    */
   async fetchAltSezon(themePid) {
     if (!themePid) return null;
@@ -79,16 +91,60 @@ class RangeCountSourceV6_2Service {
       });
 
       const attrs = response?.data?.item?.attrs?.attr || [];
-      const found = attrs.find(a => a && (a.name === 'Alt_Sezon' || a.qual === 'Alt_Sezon'));
-      const value = found && found.value != null ? String(found.value) : null;
+      const attr = (name) => {
+        const found = attrs.find(a => a && (a.name === name || a.qual === name));
+        return found && found.value != null && found.value !== '' ? String(found.value) : null;
+      };
+      const value = { altSezon: attr('Alt_Sezon'), cluster: attr('Cluster'), koleksiyonTipi: attr('Koleksiyon_Tipi') };
 
       themeAltSezonCache.set(themePid, { value, loadedAt: Date.now() });
       return value;
     } catch (error) {
-      // Hata olursa eşleştirme durmasın; Alt_Sezon boş kabul edilir.
-      console.error(`❌ IDM Alt_Sezon okunamadı (${themePid}): ${error.message}`);
+      // Hata olursa eşleştirme durmasın; tema meta boş kabul edilir.
+      console.error(`❌ IDM tema meta okunamadı (${themePid}): ${error.message}`);
       return null;
     }
+  }
+
+  /**
+   * Theme_Attributes valueset'leri (Cluster, Koleksiyon_Tipi): kod -> görünen ad.
+   * Planlanmamış colorway'lerin etiketleri ve colorway cluster harfinden koda
+   * dönüşüm için kullanılır. Okunamazsa boş map'lerle devam edilir.
+   */
+  async loadThemeValuesets() {
+    if (themeValuesetCache && (Date.now() - themeValuesetCache.loadedAt) < THEME_ALT_SEZON_TTL_MS) {
+      return themeValuesetCache;
+    }
+    const out = { cluster: new Map(), koleksiyonTipi: new Map(), loadedAt: Date.now() };
+    try {
+      const authHeader = await tokenService.getAuthorizationHeader();
+      const url = `${PLM_CONFIG.ionApiUrl}/${PLM_CONFIG.tenantId}/IDM/api/datamodel/entities/Theme_Attributes`;
+      const { data } = await axios.get(url, { headers: { 'Authorization': authHeader, 'Accept': 'application/json' } });
+      const attrs = data?.entity?.attrs?.attr || [];
+      const vs = (name) => {
+        const a = attrs.find(x => x && (x.name === name || x.qual === name));
+        return new Map(((a && a.valueset && a.valueset.value) || []).map(v => [String(v.name), v.desc || v.name]));
+      };
+      out.cluster = vs('Cluster');
+      out.koleksiyonTipi = vs('Koleksiyon_Tipi');
+    } catch (error) {
+      console.error(`❌ Theme_Attributes valueset okunamadı: ${error.message}`);
+    }
+    themeValuesetCache = out;
+    return out;
+  }
+
+  /**
+   * Colorway'in cluster KODU: tema Cluster attribute'u; yoksa colorway'in cluster
+   * harfi (FreeFieldOne, örn. "B") valueset üzerinden koda çevrilir. İkisi PLM'de
+   * birebir aynıdır (SS27'de 2790/2790 doğrulandı); harf yalnız yedek.
+   */
+  colorwayClusterCode(colorway, valuesets) {
+    if (colorway.temaCluster) return colorway.temaCluster;
+    const letter = colorway.FreeFieldOne;
+    if (!letter) return null;
+    for (const [code, desc] of valuesets.cluster) if (desc === letter) return code;
+    return letter === 'B' ? DEFAULT_CLUSTER_CODE : null;
   }
 
   /**
@@ -125,15 +181,18 @@ class RangeCountSourceV6_2Service {
       });
     });
 
-    console.log(`🎨 V6.2 — ${pids.size} benzersiz tema için IDM Alt_Sezon çekiliyor...`);
-    const altSezonMap = await this.loadAltSezonMap([...pids]);
+    console.log(`🎨 V6.2 — ${pids.size} benzersiz tema için IDM tema meta (Alt_Sezon / Cluster / Koleksiyon_Tipi) çekiliyor...`);
+    const metaMap = await this.loadAltSezonMap([...pids]);
 
     styles.forEach(style => {
       (style.StyleColorways || []).forEach(cw => {
         if (!cw) return;
         const theme = cw.Theme || cw.theme;
         const pid = theme ? theme.Description : null;
-        cw.altSezon = pid ? (altSezonMap[pid] || null) : null;
+        const meta = pid ? metaMap[pid] : null;
+        cw.altSezon = meta ? meta.altSezon : null;
+        cw.temaCluster = meta ? meta.cluster : null;          // örn. "013"
+        cw.koleksiyonTipi = meta ? meta.koleksiyonTipi : null; // örn. "001"
       });
     });
   }
@@ -167,6 +226,14 @@ class RangeCountSourceV6_2Service {
       });
 
       const styles = response.data.value || [];
+      // Sunucu sayfalarsa (@odata.nextLink) kalan sayfaları da topla; aksi halde
+      // sonuç sessizce eksik kalırdı.
+      let next = response.data['@odata.nextLink'] || response.data['odata.nextLink'];
+      for (let guard = 0; next && guard < 100; guard++) {
+        const page = await axios.get(next, { headers: { 'Authorization': authHeader, 'Content-Type': 'application/json' } });
+        styles.push(...(page.data.value || []));
+        next = page.data['@odata.nextLink'] || page.data['odata.nextLink'];
+      }
       console.log(`✅ PLM'den ${styles.length} style çekildi`);
 
       let totalColorways = 0;
@@ -193,9 +260,15 @@ class RangeCountSourceV6_2Service {
   }
 
   matchPlaceholder(placeholder, style, colorway) {
-    // Sadece B cluster
-    if (colorway.FreeFieldOne !== 'B') return false;
     if (EXCLUDED_THEME_IDS.has(colorway.ThemeId)) return false; // İptal tema
+
+    // ── Tema kırılımları (Cluster / Koleksiyon Tipi) ───
+    // Eskiden yalnız B cluster sayılıyordu; artık plan satırının cluster'ı ve
+    // koleksiyon tipi aranır. Kırılım taşımayan (eski) plan satırında önceki
+    // davranış: yalnız B, koleksiyon tipi şartı yok.
+    const planCluster = placeholder.ClusterCode || DEFAULT_CLUSTER_CODE;
+    if (colorway.clusterCode !== planCluster) return false;
+    if (placeholder.KoleksiyonTipiCode && colorway.koleksiyonTipi !== placeholder.KoleksiyonTipiCode) return false;
 
     // ── Eski kriterler ──────────────────────────────────
     if (!(style.Brand && style.Brand.Id === placeholder.BrandId)) return false;
@@ -221,8 +294,20 @@ class RangeCountSourceV6_2Service {
 
       const plmStyles = await this.fetchStylesFromPLM();
 
-      // Tema PID'lerinden Alt_Sezon'u çöz ve colorway'lere iliştir.
+      // Tema PID'lerinden Alt_Sezon / Cluster / Koleksiyon_Tipi'ni çöz ve colorway'lere iliştir.
       await this.annotateAltSezon(plmStyles);
+      const valuesets = await this.loadThemeValuesets();
+      plmStyles.forEach(style => (style.StyleColorways || []).forEach(cw => {
+        if (cw) cw.clusterCode = this.colorwayClusterCode(cw, valuesets);
+      }));
+      const clusterAd = (code, fb) => (code ? (valuesets.cluster.get(String(code)) || fb || code) : null);
+      const kolAd = (code, fb) => (code ? (valuesets.koleksiyonTipi.get(String(code)) || fb || code) : null);
+
+      // Değerlendirme kapsamı: planda geçen (cluster, koleksiyon tipi) kombinasyonları.
+      // Planlanmamış colorway'ler yalnız bu kapsamdaysa listelenir (eskiden: yalnız B).
+      const scope = new Set(this.placeholders.map(p =>
+        `${p.ClusterCode || DEFAULT_CLUSTER_CODE}|${p.KoleksiyonTipiCode || '*'}`));
+      const inScope = (cw) => scope.has(`${cw.clusterCode}|${cw.koleksiyonTipi}`) || scope.has(`${cw.clusterCode}|*`);
 
       // Görünen isimleri ID'den (tr-tr) çözmek için PLM lookup'larını yükle.
       // ID tek gerçek; isim her satırda buradan türetilir (PLM diline bağımsız, tutarlı).
@@ -253,6 +338,8 @@ class RangeCountSourceV6_2Service {
                 freeFieldFive: colorway.FreeFieldFive || null,
                 styleColorwayId: colorway.StyleColorwayId,
                 altSezon: colorway.altSezon || null,
+                cluster: clusterAd(colorway.clusterCode),
+                koleksiyonTipi: kolAd(colorway.koleksiyonTipi),
                 psf: style.MarketField3 ? style.MarketField3.Name : null,
                 onAdet: style.NumericValue1 || null,
                 planlananAdet: style.Quantity || null,
@@ -280,6 +367,14 @@ class RangeCountSourceV6_2Service {
           lifeStyleGrupId: placeholder.CUD4,
           ft: plmLookupService.name(lk, 'koleksiyonTipi', placeholder.CUD5, placeholder.FT),
           ftId: placeholder.CUD5,
+          // CUD5'in iş tarafındaki adı "Model Özellik" (ft / ftId geriye dönük uyumluluk için korunur)
+          modelOzellik: plmLookupService.name(lk, 'koleksiyonTipi', placeholder.CUD5, placeholder.FT),
+          modelOzellikId: placeholder.CUD5,
+          // Tema kırılımları
+          cluster: clusterAd(placeholder.ClusterCode || DEFAULT_CLUSTER_CODE, placeholder.Cluster),
+          clusterCode: placeholder.ClusterCode || DEFAULT_CLUSTER_CODE,
+          koleksiyonTipi: kolAd(placeholder.KoleksiyonTipiCode, placeholder['Koleksiyon Tipi']),
+          koleksiyonTipiCode: placeholder.KoleksiyonTipiCode || null,
           segment: plmLookupService.name(lk, 'segment', placeholder.UDF5Id, placeholder.Segment),
           segmentId: placeholder.UDF5Id,
           // V6.2 ekleri
@@ -304,8 +399,9 @@ class RangeCountSourceV6_2Service {
       console.log(`✅ ${results.length} placeholder için eşleştirme tamamlandı`);
       console.log(`📊 Toplam ${matchedColorwayIds.size} colorway eşleşti`);
 
-      // Eşleşmeyen B-cluster colorway'ler (Plan=0, Gerçekleşen=1)
-      console.log(`\n🔍 Planlanmayan B-cluster colorway'ler ekleniyor...`);
+      // Eşleşmeyen colorway'ler (Plan=0, Gerçekleşen=1) — plan kapsamındaki
+      // cluster / koleksiyon tipi kombinasyonlarıyla sınırlı.
+      console.log(`\n🔍 Planlanmayan (kapsam içi) colorway'ler ekleniyor...`);
       let unmatchedCount = 0;
 
       for (const style of plmStyles) {
@@ -313,7 +409,7 @@ class RangeCountSourceV6_2Service {
 
         for (const colorway of style.StyleColorways) {
           if (!colorway) continue;
-          if (colorway.FreeFieldOne !== 'B') continue;
+          if (!inScope(colorway)) continue;
           if (EXCLUDED_THEME_IDS.has(colorway.ThemeId)) continue; // İptal tema
           if (matchedColorwayIds.has(colorway.StyleColorwayId)) continue;
 
@@ -336,6 +432,12 @@ class RangeCountSourceV6_2Service {
             lifeStyleGrupId: colorway.ColorwayUserDefinedField4?.Id || null,
             ft: plmLookupService.name(lk, 'koleksiyonTipi', colorway.ColorwayUserDefinedField5?.Id, colorway.ColorwayUserDefinedField5?.Name || null),
             ftId: colorway.ColorwayUserDefinedField5?.Id || null,
+            modelOzellik: plmLookupService.name(lk, 'koleksiyonTipi', colorway.ColorwayUserDefinedField5?.Id, colorway.ColorwayUserDefinedField5?.Name || null),
+            modelOzellikId: colorway.ColorwayUserDefinedField5?.Id || null,
+            cluster: clusterAd(colorway.clusterCode),
+            clusterCode: colorway.clusterCode || null,
+            koleksiyonTipi: kolAd(colorway.koleksiyonTipi),
+            koleksiyonTipiCode: colorway.koleksiyonTipi || null,
             segment: plmLookupService.name(lk, 'segment', style.UserDefinedField5?.Id, style.UserDefinedField5?.Name || null),
             segmentId: style.UserDefinedField5?.Id || null,
             // V6.2 ekleri
@@ -360,6 +462,8 @@ class RangeCountSourceV6_2Service {
               freeFieldFive: colorway.FreeFieldFive || null,
               styleColorwayId: colorway.StyleColorwayId,
               altSezon: colorway.altSezon || null,
+              cluster: clusterAd(colorway.clusterCode),
+              koleksiyonTipi: kolAd(colorway.koleksiyonTipi),
               psf: style.MarketField3?.Name || null,
               onAdet: style.NumericValue1 || null,
               planlananAdet: style.Quantity || null,
