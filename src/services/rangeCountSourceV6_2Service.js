@@ -303,11 +303,13 @@ class RangeCountSourceV6_2Service {
       const clusterAd = (code, fb) => (code ? (valuesets.cluster.get(String(code)) || fb || code) : null);
       const kolAd = (code, fb) => (code ? (valuesets.koleksiyonTipi.get(String(code)) || fb || code) : null);
 
-      // Değerlendirme kapsamı: planda geçen (cluster, koleksiyon tipi) kombinasyonları.
-      // Planlanmamış colorway'ler yalnız bu kapsamdaysa listelenir (eskiden: yalnız B).
-      const scope = new Set(this.placeholders.map(p =>
-        `${p.ClusterCode || DEFAULT_CLUSTER_CODE}|${p.KoleksiyonTipiCode || '*'}`));
-      const inScope = (cw) => scope.has(`${cw.clusterCode}|${cw.koleksiyonTipi}`) || scope.has(`${cw.clusterCode}|*`);
+      // Değerlendirme kapsamı: planda geçen cluster'lar (eskiden: yalnız B).
+      // Koleksiyon tipi kapsamı DARALTMAZ: plan yalnız "Ana Koleksiyon" içerse de
+      // aynı cluster'daki diğer koleksiyon tiplerinin colorway'leri Plan=0 olarak
+      // listelenir; aksi halde widget'ın Koleksiyon Tipi filtresinde hiç görünmezler.
+      // (Planlı satırların koleksiyon tipi eşleştirmesi matchPlaceholder'da katı kalır.)
+      const scope = new Set(this.placeholders.map(p => p.ClusterCode || DEFAULT_CLUSTER_CODE));
+      const inScope = (cw) => scope.has(cw.clusterCode);
 
       // Görünen isimleri ID'den (tr-tr) çözmek için PLM lookup'larını yükle.
       // ID tek gerçek; isim her satırda buradan türetilir (PLM diline bağımsız, tutarlı).
@@ -399,8 +401,8 @@ class RangeCountSourceV6_2Service {
       console.log(`✅ ${results.length} placeholder için eşleştirme tamamlandı`);
       console.log(`📊 Toplam ${matchedColorwayIds.size} colorway eşleşti`);
 
-      // Eşleşmeyen colorway'ler (Plan=0, Gerçekleşen=1) — plan kapsamındaki
-      // cluster / koleksiyon tipi kombinasyonlarıyla sınırlı.
+      // Eşleşmeyen colorway'ler (Plan=0, Gerçekleşen=1) — plandaki cluster'larla
+      // sınırlı; tüm koleksiyon tipleri dahil.
       console.log(`\n🔍 Planlanmayan (kapsam içi) colorway'ler ekleniyor...`);
       let unmatchedCount = 0;
 
