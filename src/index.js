@@ -52,6 +52,19 @@ app.use('/api/style-costing', styleCostingRoutes);
 app.use('/api', bannerRoutes);
 app.use('/api/theme-category', plmThemeCategoryRoutes);
 
+// TST ortamı ayrı kapıdan: /tst/api/... (TST_PLM_TENANT_ID yoksa kapalı; hata canlıyı durdurmaz)
+try {
+  const tst = require('./tst')([
+    ['/api/range-count-source-v6-2', './routes/rangeCountSourceV6_2.routes'],
+    ['/api/range-v7-2', './routes/rangeV7_2.routes'],
+    ['/api/theme-category', './routes/plmThemeCategory.routes'],
+    ['/api/style-costing', './routes/styleCosting.routes']
+  ]);
+  if (tst) app.use('/tst', tst);
+} catch (err) {
+  console.error('TST kapısı açılamadı (canlı etkilenmez):', err.message);
+}
+
 // Widget HTML endpoint
 app.get('/widget.html', (req, res) => {
   res.send(`<!DOCTYPE html>
